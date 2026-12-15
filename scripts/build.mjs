@@ -39,7 +39,7 @@ function clashToNodes(text) {
   const items = block.split(/\n\s*-\s+/).slice(1);
   for (const it of items) {
     const kv = {};
-    const re = /(\w+)\s*:\s*"?([,"{}]*)"?/g;
+    const re = /(\w+)\s*:\s*"?([^,"{}]*)"?/g;
     let mm;
     while ((mm = re.exec(it)) !== null) kv[mm[1]] = mm[2].trim();
     const { type, server, port, password, uuid, cipher, name } = kv;
