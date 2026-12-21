@@ -1,5 +1,6 @@
-// 拉取远程订阅源 + 合并固化节点，去重后生成 base64 订阅
+// 拉取远程订阅源 + 合并固化节点，去重后生成 base64 订阅与 Clash 订阅
 // 用法: node scripts/build.mjs
+// 产物: dist/nodes.txt(明文节点)  dist/sub.txt(base64 节点串)  dist/clash.yaml(Clash/mihomo 配置)
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -37,7 +38,7 @@ function clashToNodes(text) {
   const items = block.split(/\n\s*-\s+/).slice(1);
   for (const it of items) {
     const kv = {};
-    const re = /(\w+)\s*:\s*"?([^,"{}]*)"?/g;
+    const re = /(\w+)\s*:\s*"?([,"{}]*)"?/g;
     let mm;
     while ((mm = re.exec(it)) !== null) kv[mm[1]] = mm[2].trim();
     const { type, server, port, password, uuid, cipher, name } = kv;
@@ -189,6 +190,211 @@ async function fetchSource(url) {
   } finally { clearTimeout(timer); }
 }
 
+/* ============ 节点串 -> mihomo(Clash Meta) proxies ============ */
+
+function b64decode(s) {
+  return Buffer.from(String(s).replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8');
+}
+function yamlStr(v) {
+  return '"' + String(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
+}
+function hostPort(rest) {
+  let m = rest.match(/^\[([^\]]+)\]:(\d+)/);
+  if (m) return { server: m[1], port: Number(m[2]) };
+  m = rest.match(/^([^:/?#]+):(\d+)/);
+  if (m) return { server: m[1], port: Number(m[2]) };
+  return null;
+}
+
+function parseVless(node) {
+  let m = node.match(/^vless:\/\/([^@]+)@\[([^\]]+)\]:(\d+)(?:\?([^#]*))?(?:#(.*))?$/)
+    || node.match(/^vless:\/\/([^@]+)@([^:/?#]+):(\d+)(?:\?([^#]*))?(?:#(.*))?$/);
+  if (!m) return null;
+  const [, uuid, server, port, qs, nameRaw] = m;
+  if (!uuid || !server || !port) return null;
+  const q = new URLSearchParams(qs || '');
+  const name = nameRaw ? decodeURIComponent(nameRaw) : `${server}:${port}`;
+  const network = (q.get('type') || 'tcp').toLowerCase();
+  const security = (q.get('security') || '').toLowerCase();
+  const o = { name, type: 'vless', server, port: Number(port), uuid, udp: true, network };
+  const encryption = q.get('encryption');
+  if (encryption && encryption !== 'none') o.encryption = encryption;
+  const flow = q.get('flow');
+  if (flow) o.flow = flow;
+  const sni = q.get('sni') || q.get('servername');
+  const fp = q.get('fp');
+  if (security === 'reality') {
+    o.tls = true;
+    o['reality-opts'] = { 'public-key': q.get('pbk') || '', 'short-id': q.get('sid') || '' };
+    if (sni) o.servername = sni;
+  } else if (security === 'tls') {
+    o.tls = true;
+    if (sni) o.servername = sni;
+  }
+  if (fp) o['client-fingerprint'] = fp;
+  const alpn = q.get('alpn');
+  if (alpn) o.alpn = alpn.split(',').filter(Boolean);
+  if (network === 'ws') {
+    const host = q.get('host');
+    const p = q.get('path') || '/';
+    o['ws-opts'] = { path: decodeURIComponent(p), headers: host ? { Host: host } : {} };
+  } else if (network === 'grpc') {
+    o['grpc-opts'] = { 'grpc-service-name': (q.get('serviceName') || q.get('servicename') || '').split(',')[0] };
+  }
+  return o;
+}
+
+function parseVmess(node) {
+  let j;
+  try { j = JSON.parse(b64decode(node.slice(8))); } catch { return null; }
+  if (!j.add || !j.port || !j.id) return null;
+  const name = j.ps || `${j.add}:${j.port}`;
+  const network = (j.net || 'tcp').toLowerCase();
+  const o = {
+    name, type: 'vmess', server: j.add, port: Number(j.port), uuid: j.id,
+    alterId: Number(j.aid || 0), cipher: j.scy || 'auto', network, udp: true,
+  };
+  if (j.tls === 'tls' || j.tls === true) {
+    o.tls = true;
+    o.servername = j.sni || j.host || '';
+  }
+  const alpn = j.alpn;
+  if (alpn) o.alpn = String(alpn).split(',').filter(Boolean);
+  if (network === 'ws') {
+    o['ws-opts'] = { path: j.path || '/', headers: j.host ? { Host: j.host } : {} };
+  } else if (network === 'grpc') {
+    o['grpc-opts'] = { 'grpc-service-name': (j.path || '').split(',')[0] };
+  }
+  return o;
+}
+
+function parseTrojan(node) {
+  let m = node.match(/^trojan:\/\/([^@]+)@\[([^\]]+)\]:(\d+)(?:\?([^#]*))?(?:#(.*))?$/)
+    || node.match(/^trojan:\/\/([^@]+)@([^:/?#]+):(\d+)(?:\?([^#]*))?(?:#(.*))?$/);
+  if (!m) return null;
+  const [, password, server, port, qs, nameRaw] = m;
+  if (!password || !server || !port) return null;
+  const q = new URLSearchParams(qs || '');
+  const name = nameRaw ? decodeURIComponent(nameRaw) : `${server}:${port}`;
+  const network = (q.get('type') || 'tcp').toLowerCase();
+  const o = { name, type: 'trojan', server, port: Number(port), password, network, udp: true };
+  const sni = q.get('sni') || q.get('peer');
+  if (sni) o.sni = sni;
+  const alpn = q.get('alpn');
+  if (alpn) o.alpn = alpn.split(',').filter(Boolean);
+  if (network === 'ws') {
+    const host = q.get('host');
+    o['ws-opts'] = { path: q.get('path') || '/', headers: host ? { Host: host } : {} };
+  }
+  return o;
+}
+
+const SS_METHOD_MAP = {
+  'chacha20-poly1305': 'chacha20-ietf-poly1305',
+  'chacha20': 'chacha20-ietf',
+};
+const SS_METHOD_OK = new Set([
+  'aes-128-gcm', 'aes-192-gcm', 'aes-256-gcm',
+  'aes-128-cfb', 'aes-192-cfb', 'aes-256-cfb',
+  'aes-128-ctr', 'aes-192-ctr', 'aes-256-ctr',
+  'chacha20', 'chacha20-ietf', 'chacha20-ietf-poly1305',
+  'xchacha20-ietf-poly1305', 'xchacha20-poly1305', 'rc4-md5', 'none',
+  '2022-blake3-aes-128-gcm', '2022-blake3-aes-192-gcm',
+  '2022-blake3-aes-256-gcm', '2022-blake3-chacha20-poly1305',
+]);
+
+function parseSs(node) {
+  let rest = node.slice(5).split('#')[0];
+  if (/[?&]plugin=/.test(rest)) return null; // 带 plugin(v2ray-plugin 等)的 ss 暂不支持
+  let method, password, server, port;
+  let cred, hp;
+  if (rest.includes('@')) {
+    [cred, hp] = rest.split('@');
+    let credDec = cred;
+    try { const d = b64decode(cred); if (d.includes(':')) credDec = d; } catch {}
+    [method, password] = credDec.split(':');
+  } else {
+    const dec = b64decode(rest);
+    [cred, hp] = dec.split('@');
+    [method, password] = cred.split(':');
+  }
+  const hp2 = hostPort(hp);
+  if (!hp2) return null;
+  server = hp2.server; port = hp2.port;
+  if (!server || !port || !method || !password) return null;
+  method = SS_METHOD_MAP[method] || method;
+  if (!SS_METHOD_OK.has(method)) return null;
+  const nameRaw = node.split('#')[1];
+  const name = nameRaw ? decodeURIComponent(nameRaw) : `${server}:${port}`;
+  return { name, type: 'ss', server, port: Number(port), cipher: method, password, udp: true };
+}
+
+function dumpProxy(o) {
+  const lines = [`  - name: ${yamlStr(o.name)}`, `    type: ${o.type}`, `    server: ${yamlStr(o.server)}`, `    port: ${o.port}`, `    udp: ${o.udp}`];
+  if (o.uuid) lines.push(`    uuid: ${yamlStr(o.uuid)}`);
+  if (o.alterId !== undefined) lines.push(`    alterId: ${o.alterId}`);
+  if (o.cipher) lines.push(`    cipher: ${yamlStr(o.cipher)}`);
+  if (o.password) lines.push(`    password: ${yamlStr(o.password)}`);
+  if (o.encryption) lines.push(`    encryption: ${yamlStr(o.encryption)}`);
+  if (o.flow) lines.push(`    flow: ${yamlStr(o.flow)}`);
+  if (o.network) lines.push(`    network: ${o.network}`);
+  if (o.tls !== undefined) lines.push(`    tls: ${o.tls}`);
+  if (o.servername) lines.push(`    servername: ${yamlStr(o.servername)}`);
+  if (o.sni) lines.push(`    sni: ${yamlStr(o.sni)}`);
+  if (o['client-fingerprint']) lines.push(`    client-fingerprint: ${yamlStr(o['client-fingerprint'])}`);
+  if (o.alpn) lines.push(`    alpn: [${o.alpn.map(yamlStr).join(', ')}]`);
+  if (o['reality-opts']) lines.push(`    reality-opts:\n      public-key: ${yamlStr(o['reality-opts']['public-key'])}\n      short-id: ${yamlStr(o['reality-opts']['short-id'])}`);
+  if (o['ws-opts']) lines.push(`    ws-opts:\n      path: ${yamlStr(o['ws-opts'].path)}` + (o['ws-opts'].headers && o['ws-opts'].headers.Host ? `\n      headers:\n        Host: ${yamlStr(o['ws-opts'].headers.Host)}` : ''));
+  if (o['grpc-opts']) lines.push(`    grpc-opts:\n      grpc-service-name: ${yamlStr(o['grpc-opts']['grpc-service-name'])}`);
+  return lines.join('\n');
+}
+
+function buildClashYaml(list) {
+  const proxies = [];
+  const seen = new Set();
+  for (const node of list) {
+    let o = null;
+    if (node.startsWith('vless://')) o = parseVless(node);
+    else if (node.startsWith('vmess://')) o = parseVmess(node);
+    else if (node.startsWith('trojan://')) o = parseTrojan(node);
+    else if (node.startsWith('ss://')) o = parseSs(node);
+    if (!o) continue;
+    if (seen.has(o.name)) o.name = `${o.name}#${proxies.length + 1}`;
+    seen.add(o.name);
+    proxies.push(o);
+  }
+  const names = proxies.map(p => yamlStr(p.name));
+  const head = [
+    'mixed-port: 7890',
+    'allow-lan: false',
+    'mode: rule',
+    'log-level: info',
+    'ipv6: true',
+    'external-controller: 127.0.0.1:9090',
+    'dns:',
+    '  enable: true',
+    '  enhanced-mode: fake-ip',
+    '  nameserver: [223.5.5.5, 119.29.29.29]',
+    '  fallback: [https://1.1.1.1/dns-query, https://8.8.8.8/dns-query]',
+    'proxies:',
+    proxies.map(dumpProxy).join('\n'),
+    'proxy-groups:',
+    '  - name: 🔰 节点选择',
+    '    type: select',
+    '    proxies: [♻️ 自动选择' + (names.length ? ', ' + names.join(', ') : '') + ']',
+    '  - name: ♻️ 自动选择',
+    '    type: url-test',
+    '    url: https://www.gstatic.com/generate_204',
+    '    interval: 300',
+    '    tolerance: 50',
+    '    proxies: [' + names.join(', ') + ']',
+    'rules:',
+    '  - GEOIP,CN,DIRECT',
+    '  - MATCH,🔰 节点选择',
+  ].join('\n');
+  return { yaml: head + '\n', count: proxies.length };
+}
+
 async function main() {
   const sources = readLines(sourcesFile);
   const fixed = readLines(nodesFile);
@@ -211,12 +417,17 @@ async function main() {
   const b64 = Buffer.from(list.join('\n'), 'utf8').toString('base64');
   fs.writeFileSync(path.join(distDir, 'sub.txt'), b64, 'utf8');
 
+  // 生成 Clash / mihomo 订阅配置
+  const { yaml: clashYaml, count: clashCount } = buildClashYaml(list);
+  fs.writeFileSync(path.join(distDir, 'clash.yaml'), clashYaml, 'utf8');
+
   const byProto = {};
   for (const n of list) {
     const p = n.split('://')[0];
     byProto[p] = (byProto[p] || 0) + 1;
   }
   console.log(`\n汇总去重后节点: ${list.length}`);
+  console.log(`Clash 订阅: dist/clash.yaml  proxies=${clashCount}`);
   console.log(JSON.stringify(byProto, null, 2));
 }
 
